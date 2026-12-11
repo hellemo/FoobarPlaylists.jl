@@ -31,6 +31,48 @@ const FPL_MAGIC = UInt8[
     0x85, 0x2c, 0x3b, 0xcc, 0x14, 0x01, 0xd3, 0xf2
 ]
 
+# Sentinels foobar2000 uses for "no ReplayGain value"
+const RG_GAIN_UNSET = -1000.0f0
+const RG_PEAK_UNSET = -1.0f0
+
+unset_if_nan(x::Real, sentinel::Float32) = (y = Float32(x); ifelse(isnan(y), sentinel, y))
+
+is_upper_key(k::AbstractString) = !any(islowercase, k)
+is_lower_key(k::AbstractString) = !any(isuppercase, k)
+
+# Tag keys are case-insensitive in foobar2000 and stored upper-case; values of keys
+# differing only in case are merged.
+function normalize_tags(tags::AbstractDict)
+    tags isa Dict{String, Vector{String}} && all(is_upper_key, keys(tags)) && return tags
+    out = Dict{String, Vector{String}}()
+    for (k, vals) in tags
+        append!(get!(Vector{String}, out, uppercase(k)), vals)
+    end
+    return out
+end
+
+# Technical info keys are stored lower-case; case-insensitive duplicates are ambiguous.
+function normalize_info(info::AbstractDict)
+    info isa Dict{String, String} && all(is_lower_key, keys(info)) && return info
+    out = Dict{String, String}()
+    for (k, v) in info
+        lk = lowercase(k)
+        haskey(out, lk) && throw(ArgumentError("duplicate info key $(repr(lk)) (info keys are case-insensitive)"))
+        out[lk] = v
+    end
+    return out
+end
+
+"""
+    FPLTrack(; uri, path, subsong=0, filesize=0, timestamp=0, duration=0.0,
+               rg_track_gain, rg_album_gain, rg_track_peak, rg_album_peak,
+               tags=Dict(), info=Dict())
+
+One playlist entry. Tag keys are normalised to upper case (values of keys that differ
+only in case are merged) and info keys to lower case (case-insensitive duplicates throw
+an `ArgumentError`). Missing ReplayGain values are `$(RG_GAIN_UNSET)` (gain) and
+`$(RG_PEAK_UNSET)` (peak); `NaN` is converted to these sentinels.
+"""
 Base.@kwdef struct FPLTrack
     uri::String
     path::String
@@ -38,12 +80,22 @@ Base.@kwdef struct FPLTrack
     filesize::UInt64 = 0
     timestamp::UInt64 = 0
     duration::Float64 = 0.0
-    rg_track_gain::Float32 = -1000.0f0
-    rg_album_gain::Float32 = -1000.0f0
-    rg_track_peak::Float32 = -1.0f0
-    rg_album_peak::Float32 = -1.0f0
+    rg_track_gain::Float32 = RG_GAIN_UNSET
+    rg_album_gain::Float32 = RG_GAIN_UNSET
+    rg_track_peak::Float32 = RG_PEAK_UNSET
+    rg_album_peak::Float32 = RG_PEAK_UNSET
     tags::Dict{String, Vector{String}} = Dict{String, Vector{String}}()
     info::Dict{String, String} = Dict{String, String}()
+
+    function FPLTrack(uri, path, subsong, filesize, timestamp, duration,
+                      rg_track_gain, rg_album_gain, rg_track_peak, rg_album_peak, tags, info)
+        return new(uri, path, subsong, filesize, timestamp, duration,
+                   unset_if_nan(rg_track_gain, RG_GAIN_UNSET),
+                   unset_if_nan(rg_album_gain, RG_GAIN_UNSET),
+                   unset_if_nan(rg_track_peak, RG_PEAK_UNSET),
+                   unset_if_nan(rg_album_peak, RG_PEAK_UNSET),
+                   normalize_tags(tags), normalize_info(info))
+    end
 end
 
 
@@ -54,6 +106,11 @@ end
 Base.length(pl::FPLPlaylist) = length(pl.tracks)
 Base.getindex(pl::FPLPlaylist, i) = pl.tracks[i]
 Base.iterate(pl::FPLPlaylist, state...) = iterate(pl.tracks, state...)
+
+function first_tag(t::FPLTrack, key::AbstractString)
+    vals = get(t.tags, key, nothing)
+    return isnothing(vals) || isempty(vals) ? nothing : first(vals)
+end
 
 function Base.show(io::IO, pl::FPLPlaylist)
     total_sec = sum(t.duration for t in pl.tracks; init = 0.0)
@@ -66,8 +123,8 @@ function Base.show(io::IO, ::MIME"text/plain", pl::FPLPlaylist)
     mins = round(Int, total_sec / 60)
     println(io, "FPLPlaylist ($(length(pl.tracks)) tracks, $(mins) min):")
     for (i, t) in enumerate(first(pl.tracks, 10))
-        title = haskey(t.tags, "TITLE") ? first(t.tags["TITLE"]) : basename(t.path)
-        artist = haskey(t.tags, "ARTIST") ? first(t.tags["ARTIST"]) : ""
+        title = something(first_tag(t, "TITLE"), last(split(t.path, ('/', '\\'))))
+        artist = something(first_tag(t, "ARTIST"), "")
         label = isempty(artist) ? title : "$artist — $title"
         println(io, "  ", lpad(i, 3), ". ", label)
     end
@@ -244,18 +301,13 @@ function write_fpl(filepath::AbstractString, playlist::FPLPlaylist)
             has_meta = !isempty(flat_tags) || !isempty(flat_info)
             flags = has_meta ? UInt32(0x11) : UInt32(0x10)
 
-                       rg_tg = isnan(t.rg_track_gain) ? -1000.0f0 : t.rg_track_gain
-            rg_ag = isnan(t.rg_album_gain) ? -1000.0f0 : t.rg_album_gain
-            rg_tp = isnan(t.rg_track_peak) ? -1.0f0    : t.rg_track_peak
-            rg_ap = isnan(t.rg_album_peak) ? -1.0f0    : t.rg_album_peak
-
             write(io, htol(flags))
             write(io, htol(intern!(t.uri)))
             write(io, htol(t.subsong))
             write(io, htol(t.filesize))
             write(io, htol(t.timestamp))
             write(io, htol(t.duration))
-            write(io, htol(rg_tg), htol(rg_ag), htol(rg_tp), htol(rg_ap))
+            write(io, htol(t.rg_track_gain), htol(t.rg_album_gain), htol(t.rg_track_peak), htol(t.rg_album_peak))
 
                         if has_meta
                 n_prim = UInt32(length(flat_tags))
