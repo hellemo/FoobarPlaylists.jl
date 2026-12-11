@@ -131,117 +131,124 @@ function Base.show(io::IO, ::MIME"text/plain", pl::FPLPlaylist)
     length(pl.tracks) > 10 && println(io, "  ... ($(length(pl.tracks) - 10) more tracks)")
 end
 
-function pool_string(pool::Vector{UInt8}, offset::UInt32)::String
-    start_idx = Int(offset) + 1
-    (start_idx < 1 || start_idx > length(pool)) && return ""
-    nul_idx = findnext(==(0x00), pool, start_idx)
-    end_idx = isnothing(nul_idx) ? length(pool) : nul_idx - 1
-    return String(copy(@view pool[start_idx:end_idx]))
+# ---------------------------------------------------------------------------
+# Binary layout (little-endian), following foobar2000's playlist format:
+#
+#   magic[16]  pool_size::UInt32  pool[pool_size]  track_count::UInt32  track*
+#
+#   track:  flags::UInt32  uri_offset::UInt32  subsong::UInt32
+#           -- only if flags & FLAG_HAS_INFO --
+#           filesize::UInt64  timestamp::UInt64  duration::Float64
+#           rg_album_gain rg_track_gain rg_album_peak rg_track_peak ::Float32
+#           n_words::UInt32  words::UInt32[n_words]
+#
+#   words:  [1] pk  number of primary keys
+#           [2] ns  number of secondary (info) pairs
+#           [3] sec offset of the secondary section, counted from word 4
+#           pk × (value_index, key_offset)   value_index = first value of that key
+#           one count word (primary value count)
+#           pv primary value offsets          pv = sec - 2pk - 1
+#           ns × (key_offset, value_offset)
+#
+# A key owns all values from its value_index up to the next key's value_index,
+# which is how multi-value tags are encoded.
+# ---------------------------------------------------------------------------
+
+const FLAG_HAS_INFO = 0x00000001
+# Flags written for every track: bit 0 = extended info present. Bit 4 is kept from
+# the original writer; its meaning is not documented.
+const WRITE_FLAGS = 0x00000011
+
+read_le(io::IO, ::Type{T}) where {T} = ltoh(read(io, T))
+
+corrupt(msg) = throw(ArgumentError("corrupt .fpl playlist: " * msg))
+
+function pool_string(pool::Vector{UInt8}, offset::UInt32)
+    start = Int(offset) + 1
+    start > length(pool) && return ""
+    stop = something(findnext(==(0x00), pool, start), length(pool) + 1) - 1
+    return String(pool[start:stop])
 end
 
 uri_to_path(uri::String)::String = startswith(uri, "file://") ? uri[8:end] : uri
 
+# Decode a track's metadata word block into `tags` and `info`.
+function parse_meta!(tags, info, pool, w::AbstractVector{UInt32})
+    n = length(w)
+    n >= 3 || corrupt("metadata block has $n words")
+    pk, ns, sec = Int(w[1]), Int(w[2]), Int(w[3])
+    first_val = 2pk + 5             # after header, key pairs and the count word
+    first_sec = sec + 4
+    nvals = first_sec - first_val
+    first_sec + 2ns - 1 == n || corrupt("metadata block size mismatch")
+    nvals >= 0 || (pk == 0 && sec == 0) || corrupt("primary keys overlap values")
+    # key pair i (1-based): value_index at w[2i+2], key offset at w[2i+3]
+    for i in 2:pk
+        w[2i + 2] > w[2i] || corrupt("primary key indices not increasing")
+    end
+
+    key = ""
+    next_key = 1
+    for j in 0:(nvals - 1)
+        while next_key <= pk && w[2next_key + 2] <= j
+            key = uppercase(pool_string(pool, w[2next_key + 3]))
+            next_key += 1
+        end
+        isempty(key) && continue
+        push!(get!(Vector{String}, tags, key), pool_string(pool, w[first_val + j]))
+    end
+
+    for s in 0:(ns - 1)
+        k = lowercase(pool_string(pool, w[first_sec + 2s]))
+        isempty(k) || (info[k] = pool_string(pool, w[first_sec + 2s + 1]))
+    end
+    return nothing
+end
+
+function read_track(io::IO, pool::Vector{UInt8})
+    flags = read_le(io, UInt32)
+    uri = pool_string(pool, read_le(io, UInt32))
+    path = uri_to_path(uri)
+    subsong = read_le(io, UInt32)
+    tags = Dict{String, Vector{String}}()
+    info = Dict{String, String}()
+    iszero(flags & FLAG_HAS_INFO) && return FPLTrack(; uri, path, subsong, tags, info)
+
+    filesize = read_le(io, UInt64)
+    timestamp = read_le(io, UInt64)
+    duration = read_le(io, Float64)
+    rg_album_gain = read_le(io, Float32)
+    rg_track_gain = read_le(io, Float32)
+    rg_album_peak = read_le(io, Float32)
+    rg_track_peak = read_le(io, Float32)
+
+    words = Vector{UInt32}(undef, read_le(io, UInt32))
+    read!(io, words)
+    map!(ltoh, words, words)
+    parse_meta!(tags, info, pool, words)
+
+    return FPLTrack(; uri, path, subsong, filesize, timestamp, duration,
+                    rg_track_gain, rg_album_gain, rg_track_peak, rg_album_peak, tags, info)
+end
+
 """
     read_fpl(path_or_io) -> FPLPlaylist
 
-Parse a foobar2000 binary `.fpl` playlist file or `IO` stream.
+Parse a foobar2000 binary `.fpl` playlist file or `IO` stream, starting at the
+stream's current position.
 """
-function read_fpl(io::IO)::FPLPlaylist
-    seekstart(io)
-    magic = read(io, 16)
-    magic == FPL_MAGIC || error("Not a valid foobar2000 .fpl playlist (invalid magic header)")
-
-    pool_size = ltoh(read(io, UInt32))
+function read_fpl(io::IO)
+    read(io, 16) == FPL_MAGIC || throw(ArgumentError("not a foobar2000 .fpl playlist (invalid magic header)"))
+    pool_size = read_le(io, UInt32)
     pool = read(io, pool_size)
-    length(pool) == pool_size || error("Truncated .fpl string pool")
+    length(pool) == pool_size || corrupt("truncated string pool")
 
-    track_count = ltoh(read(io, UInt32))
+    track_count = read_le(io, UInt32)
     tracks = FPLTrack[]
-    sizehint!(tracks, track_count)
-
-    key_dict = Dict{UInt32, String}()
-
+    sizehint!(tracks, min(track_count, 1 << 16))   # count is untrusted
     for _ in 1:track_count
-        flags = ltoh(read(io, UInt32))
-        uri_offset = ltoh(read(io, UInt32))
-        uri = pool_string(pool, uri_offset)
-        path = uri_to_path(uri)
-
-        subsong = ltoh(read(io, UInt32))
-        fsize = ltoh(read(io, UInt64))
-        tstamp = ltoh(read(io, UInt64))
-        duration = ltoh(read(io, Float64))
-
-        rg_tg = ltoh(read(io, Float32))
-        rg_ag = ltoh(read(io, Float32))
-        rg_tp = ltoh(read(io, Float32))
-        rg_ap = ltoh(read(io, Float32))
-
-        tags = Dict{String, Vector{String}}()
-        info = Dict{String, String}()
-
-        if (flags & 0x01) != 0
-            mh = Int(ltoh(read(io, UInt32)))
-            meta_words = [ltoh(read(io, UInt32)) for _ in 1:mh]
-
-            np = Int(meta_words[1])
-            ns = Int(meta_words[2])
-
-            # Layout inside `meta_words[3:end]`:
-            # - Key definitions: pairs `(k_off, k_id)` at the front
-            # - Primary values: `np` words right before the secondary pairs
-            # - Secondary info: trailing `2 * ns` words `(ik_off, iv_off)`
-            sec_start = mh - 2 * ns + 1
-            val_start = sec_start - np
-
-            # 1. Update persistent key dictionary from `(k_off, k_id)` pairs in `3:(val_start - 1)`
-            i = 3
-            while i + 1 <= val_start - 1
-                k_off = meta_words[i]
-                k_id = meta_words[i + 1]
-                k_str = uppercase(pool_string(pool, k_off))
-                !isempty(k_str) && (key_dict[k_id] = k_str)
-                i += 2
-            end
-
-            # 2. Extract `np` primary tag values (slots 1..np map to key_dict[1..np], with fallback to previous key for multi-value tags)
-            last_key = ""
-            for idx in 1:np
-                v_off = meta_words[val_start + idx - 1]
-                val = pool_string(pool, v_off)
-                key = get(key_dict, UInt32(idx), get(key_dict, UInt32(idx - 1), last_key))
-                if !isempty(key)
-                    last_key = key
-                    push!(get!(tags, key, String[]), val)
-                end
-            end
-
-            # 3. Extract `ns` secondary technical info pairs
-            for s in 0:(ns - 1)
-                ik_off = meta_words[sec_start + 2 * s]
-                iv_off = meta_words[sec_start + 2 * s + 1]
-                ikey = lowercase(pool_string(pool, ik_off))
-                ival = pool_string(pool, iv_off)
-                !isempty(ikey) && (info[ikey] = ival)
-            end
-        end
-
-        push!(tracks, FPLTrack(
-            uri = uri,
-            path = path,
-            subsong = subsong,
-            filesize = fsize,
-            timestamp = tstamp,
-            duration = duration,
-            rg_track_gain = rg_tg,
-            rg_album_gain = rg_ag,
-            rg_track_peak = rg_tp,
-            rg_album_peak = rg_ap,
-            tags = tags,
-            info = info
-        ))
+        push!(tracks, read_track(io, pool))
     end
-
     return FPLPlaylist(tracks)
 end
 
@@ -250,95 +257,70 @@ function read_fpl(filepath::AbstractString)::FPLPlaylist
     return read_fpl(IOBuffer(read(filepath)))
 end
 
-"""
-    write_fpl(filepath::AbstractString, playlist::FPLPlaylist)
+# Deduplicating, NUL-terminated string pool for the writer.
+struct PoolWriter
+    io::IOBuffer
+    offsets::Dict{String, UInt32}
+end
+PoolWriter() = PoolWriter(IOBuffer(), Dict{String, UInt32}())
 
-Serialize an `FPLPlaylist` into a valid foobar2000 binary `.fpl` file.
-"""
-function write_fpl(filepath::AbstractString, playlist::FPLPlaylist)
-    pool_io = IOBuffer()
-    offsets = Dict{String, UInt32}()
+function intern!(p::PoolWriter, s::String)
+    return get!(p.offsets, s) do
+        occursin('\0', s) && throw(ArgumentError("strings in .fpl playlists cannot contain NUL: $(repr(s))"))
+        off = position(p.io)
+        off < typemax(UInt32) || throw(ArgumentError(".fpl string pool exceeds 4 GiB"))
+        write(p.io, s, 0x00)
+        UInt32(off)
+    end
+end
 
-    function intern!(s::AbstractString)::UInt32
-        str = String(s)
-        return get!(offsets, str) do
-            off = UInt32(position(pool_io))
-            write(pool_io, str, UInt8(0x00))
-            off
+# Write one track into `out`, interning its strings. `words`/`vals` are scratch buffers.
+function write_track!(out::IO, pool::PoolWriter, t::FPLTrack, words::Vector{UInt32}, vals::Vector{UInt32})
+    empty!(vals)
+    resize!(words, 3)
+    for k in sort!(collect(keys(t.tags)))
+        vs = t.tags[k]
+        isempty(vs) && continue
+        push!(words, length(vals), intern!(pool, k))
+        for v in vs
+            push!(vals, intern!(pool, v))
         end
     end
-
-    for t in playlist.tracks
-        intern!(t.uri)
-        for (k, vals) in t.tags
-            intern!(uppercase(k))
-            for v in vals
-                intern!(v)
-            end
-        end
-        for (k, v) in t.info
-            intern!(lowercase(k))
-            intern!(v)
-        end
+    pk = (length(words) - 3) ÷ 2
+    push!(words, length(vals))
+    append!(words, vals)
+    sec = length(words) - 3
+    for k in sort!(collect(keys(t.info)))
+        push!(words, intern!(pool, k), intern!(pool, t.info[k]))
     end
+    words[1], words[2], words[3] = pk, length(t.info), sec
 
-    pool_bytes = take!(pool_io)
-
-    open(filepath, "w") do io
-        write(io, FPL_MAGIC)
-        write(io, htol(UInt32(length(pool_bytes))), pool_bytes)
-        write(io, htol(UInt32(length(playlist.tracks))))
-
-        for t in playlist.tracks
-            flat_tags = Tuple{String, String}[]
-            for k in sort!(collect(keys(t.tags)))
-                for v in t.tags[k]
-                    push!(flat_tags, (uppercase(k), v))
-                end
-            end
-            flat_info = [(lowercase(k), t.info[k]) for k in sort!(collect(keys(t.info)))]
-
-            has_meta = !isempty(flat_tags) || !isempty(flat_info)
-            flags = has_meta ? UInt32(0x11) : UInt32(0x10)
-
-            write(io, htol(flags))
-            write(io, htol(intern!(t.uri)))
-            write(io, htol(t.subsong))
-            write(io, htol(t.filesize))
-            write(io, htol(t.timestamp))
-            write(io, htol(t.duration))
-            write(io, htol(t.rg_track_gain), htol(t.rg_album_gain), htol(t.rg_track_peak), htol(t.rg_album_peak))
-
-                        if has_meta
-                n_prim = UInt32(length(flat_tags))
-                n_sec = UInt32(length(flat_info))
-                sec_offset = UInt32(3 * n_prim + 1)
-                mh = UInt32(3 + sec_offset + 2 * n_sec) # 4 + 3*n_prim + 2*n_sec
-
-                write(io, htol(mh), htol(n_prim), htol(n_sec), htol(sec_offset))
-
-                # Write `(k_id, k_off)` pairs in foobar2000's exact order (`k_id` first, `k_off` second)
-                for (idx, (k, _)) in enumerate(flat_tags)
-                    write(io, htol(UInt32(idx - 1)), htol(intern!(k)))
-                end
-                # Write sentinel `n_prim`
-                write(io, htol(n_prim))
-
-                # Write `n_prim` value offsets
-                for (_, v) in flat_tags
-                    write(io, htol(intern!(v)))
-                end
-
-                # Write `n_sec` secondary `(k_off, v_off)` pairs
-                for (k, v) in flat_info
-                    write(io, htol(intern!(k)), htol(intern!(v)))
-                end
-            end
-
-        end
-    end
-
+    write(out, htol(WRITE_FLAGS), htol(intern!(pool, t.uri)), htol(t.subsong),
+          htol(t.filesize), htol(t.timestamp), htol(t.duration),
+          htol(t.rg_album_gain), htol(t.rg_track_gain), htol(t.rg_album_peak), htol(t.rg_track_peak),
+          htol(UInt32(length(words))))
+    write(out, map!(htol, words, words))
     return nothing
 end
+
+"""
+    write_fpl(path_or_io, playlist::FPLPlaylist)
+
+Serialize an `FPLPlaylist` into foobar2000's binary `.fpl` format.
+"""
+function write_fpl(io::IO, playlist::FPLPlaylist)
+    pool = PoolWriter()
+    body = IOBuffer()
+    words, vals = UInt32[], UInt32[]
+    for t in playlist.tracks
+        write_track!(body, pool, t, words, vals)
+    end
+    pool_bytes = take!(pool.io)
+    write(io, FPL_MAGIC, htol(UInt32(length(pool_bytes))), pool_bytes,
+          htol(UInt32(length(playlist.tracks))), take!(body))
+    return nothing
+end
+
+write_fpl(filepath::AbstractString, playlist::FPLPlaylist) = open(io -> write_fpl(io, playlist), filepath, "w")
 
 end # module

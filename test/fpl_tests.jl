@@ -131,3 +131,90 @@ end
         @test pl[2].rg_track_gain == -1000.0f0
     end
 end
+
+@testitem "foobar2000 metadata layout" begin
+    using FoobarPlaylists
+    const F = FoobarPlaylists
+
+    # Build a playlist by hand in the layout foobar2000 uses: one key entry per tag,
+    # pointing at its first value, so multi-value tags have fewer keys than values.
+    pool = Vector{UInt8}("file://C:\\a.flac\0ARTIST\0TITLE\0A\0B\0T\0codec\0FLAC\0")
+    off(s) = UInt32(first(findfirst(Vector{UInt8}(s * "\0"), pool)) - 1)
+    function fpl_bytes(tracks)
+        io = IOBuffer()
+        write(io, F.FPL_MAGIC, UInt32(length(pool)), pool, UInt32(length(tracks)))
+        for t in tracks
+            write(io, t)
+        end
+        return take!(io)
+    end
+    function info_track(words; flags = 0x11)
+        io = IOBuffer()
+        write(io, UInt32(flags), off("file://C:\\a.flac"), UInt32(0),
+              UInt64(10), UInt64(20), 1.5, -1f0, -2f0, 0.5f0, 0.25f0,
+              UInt32(length(words)), UInt32.(words))
+        return take!(io)
+    end
+
+    # ARTIST => [A, B], TITLE => [T]; info codec => FLAC
+    pk, pv, ns = 2, 3, 1
+    words = [pk, ns, 2pk + 1 + pv,
+             0, off("ARTIST"), 2, off("TITLE"),
+             pv, off("A"), off("B"), off("T"),
+             off("codec"), off("FLAC")]
+    bare = vcat(reinterpret(UInt8, UInt32[0x00, off("file://C:\\a.flac"), 3]))
+
+    pl = read_fpl(IOBuffer(fpl_bytes([info_track(words), bare, info_track(words)])))
+    @test length(pl) == 3
+    t = pl[1]
+    @test t.tags == Dict("ARTIST" => ["A", "B"], "TITLE" => ["T"])
+    @test t.info == Dict("codec" => "FLAC")
+    @test (t.filesize, t.timestamp, t.duration) == (10, 20, 1.5)
+    @test (t.rg_album_gain, t.rg_track_gain, t.rg_album_peak, t.rg_track_peak) == (-1f0, -2f0, 0.5f0, 0.25f0)
+
+    # A track without extended info carries only flags, uri and subsong
+    @test pl[2].path == "C:\\a.flac" && pl[2].subsong == 3 && isempty(pl[2].tags)
+    @test pl[2].rg_track_gain == F.RG_GAIN_UNSET
+    @test pl[3].tags == t.tags
+
+    # Keys do not leak between tracks
+    words_notitle = [1, 0, 2 + 1 + 1, 0, off("ARTIST"), 1, off("A")]
+    pl2 = read_fpl(IOBuffer(fpl_bytes([info_track(words), info_track(words_notitle)])))
+    @test pl2[2].tags == Dict("ARTIST" => ["A"])
+
+    # Corrupt metadata blocks raise ArgumentError, not BoundsError
+    @test_throws ArgumentError read_fpl(IOBuffer(fpl_bytes([info_track([1])])))
+    @test_throws ArgumentError read_fpl(IOBuffer(fpl_bytes([info_track([2, 0, 3, 0, 1])])))
+    @test_throws ArgumentError read_fpl(IOBuffer(UInt8[1, 2, 3]))
+
+    # Reading starts at the current stream position
+    io = IOBuffer(vcat(b"junk", fpl_bytes([bare])))
+    skip(io, 4)
+    @test length(read_fpl(io)) == 1
+end
+
+@testitem "write_fpl edge cases" begin
+    using FoobarPlaylists
+
+    tracks = [
+        FPLTrack(uri = "file://C:\\Música\\01 – Tängo.flac", path = "C:\\Música\\01 – Tängo.flac",
+                 tags = Dict("ARTIST" => ["Ånon", "Bé"], "TITLE" => ["Ñ"], "EMPTY" => String[]),
+                 info = Dict("codec" => "FLAC")),
+        FPLTrack(uri = "file://C:\\b.mp3", path = "C:\\b.mp3", duration = 3.0),
+    ]
+    io = IOBuffer()
+    write_fpl(io, FPLPlaylist(tracks))
+    pl = read_fpl(seekstart(io))
+    @test pl[1].path == tracks[1].path
+    @test pl[1].tags == Dict("ARTIST" => ["Ånon", "Bé"], "TITLE" => ["Ñ"])
+    @test pl[1].info == tracks[1].info
+    @test isempty(pl[2].tags) && pl[2].duration == 3.0
+
+    # Strings are deduplicated in the pool
+    bytes = take!(seekstart(io))
+    @test length(findall(Vector{UInt8}("Ånon"), bytes)) == 1
+
+    # NUL bytes cannot be represented in the pool
+    bad = FPLTrack(uri = "u", path = "p", tags = Dict("TITLE" => ["a\0b"]))
+    @test_throws ArgumentError write_fpl(IOBuffer(), FPLPlaylist([bad]))
+end
