@@ -218,3 +218,43 @@ end
     bad = FPLTrack(uri = "u", path = "p", tags = Dict("TITLE" => ["a\0b"]))
     @test_throws ArgumentError write_fpl(IOBuffer(), FPLPlaylist([bad]))
 end
+
+@testitem "FPLTrack normalisation and FPLPlaylist interface" begin
+    using FoobarPlaylists
+
+    t = FPLTrack(uri = "file://C:\\x\\Song.flac", path = "C:\\x\\Song.flac", rg_track_gain = NaN,
+                 tags = Dict("Title" => ["a"], "TITLE" => ["b"]), info = Dict("Codec" => "FLAC"))
+    @test sort(t.tags["TITLE"]) == ["a", "b"]
+    @test t.info == Dict("codec" => "FLAC")
+    @test t.rg_track_gain == FoobarPlaylists.RG_GAIN_UNSET
+    @test_throws ArgumentError FPLTrack(uri = "u", path = "p", info = Dict("Codec" => "A", "codec" => "B"))
+
+    empty_title = FPLTrack(uri = "", path = "C:\\x\\Other.mp3", tags = Dict("TITLE" => String[]))
+    pl = FPLPlaylist([t, empty_title])
+    @test pl isa AbstractVector{FPLTrack}
+    @test eltype(pl) == FPLTrack
+    @test pl[end] === empty_title
+    @test pl[1:1] == [t]
+    @test collect(pl) isa Vector{FPLTrack}
+    @test map(x -> x.path, pl) == ["C:\\x\\Song.flac", "C:\\x\\Other.mp3"]
+
+    shown = sprint(show, MIME"text/plain"(), pl)
+    @test occursin("2 tracks", shown) && occursin("Other.mp3", shown)
+    @test sprint(show, pl) == "FPLPlaylist(2 tracks, 0 min)"
+end
+
+@testitem "write_fpl to a path is atomic" begin
+    using FoobarPlaylists
+
+    mktempdir() do dir
+        path = joinpath(dir, "p.fpl")
+        good = FPLPlaylist([FPLTrack(uri = "file://C:\\a.flac", path = "C:\\a.flac")])
+        write_fpl(path, good)
+        original = read(path)
+
+        bad = FPLPlaylist([FPLTrack(uri = "u\0", path = "p")])
+        @test_throws ArgumentError write_fpl(path, bad)
+        @test read(path) == original          # untouched on failure
+        @test readdir(dir) == ["p.fpl"]       # no temporary files left behind
+    end
+end

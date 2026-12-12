@@ -21,9 +21,9 @@ function windows_to_wsl_path(path::AbstractString)::String
 end
 
 # Convert Unix epoch seconds to Windows FILETIME (100-ns ticks since Jan 1, 1601)
-function unix_to_filetime(unix_sec::Real)::UInt64
+function unix_to_filetime(unix_sec::Real)
     unix_sec <= 0 && return UInt64(0)
-    return UInt64(round(Int64, (unix_sec + 11644473600.0) * 10_000_000))
+    return round(UInt64, (unix_sec + 11644473600.0) * 10_000_000)
 end
 
 const FPL_MAGIC = UInt8[
@@ -98,30 +98,30 @@ Base.@kwdef struct FPLTrack
     end
 end
 
+"""
+    FPLPlaylist(tracks::AbstractVector{FPLTrack})
 
-struct FPLPlaylist
+A foobar2000 playlist: an `AbstractVector{FPLTrack}` that wraps its `tracks`.
+"""
+struct FPLPlaylist <: AbstractVector{FPLTrack}
     tracks::Vector{FPLTrack}
 end
 
-Base.length(pl::FPLPlaylist) = length(pl.tracks)
-Base.getindex(pl::FPLPlaylist, i) = pl.tracks[i]
-Base.iterate(pl::FPLPlaylist, state...) = iterate(pl.tracks, state...)
+Base.size(pl::FPLPlaylist) = size(pl.tracks)
+Base.IndexStyle(::Type{FPLPlaylist}) = IndexLinear()
+Base.@propagate_inbounds Base.getindex(pl::FPLPlaylist, i::Int) = pl.tracks[i]
 
 function first_tag(t::FPLTrack, key::AbstractString)
     vals = get(t.tags, key, nothing)
     return isnothing(vals) || isempty(vals) ? nothing : first(vals)
 end
 
-function Base.show(io::IO, pl::FPLPlaylist)
-    total_sec = sum(t.duration for t in pl.tracks; init = 0.0)
-    mins = round(Int, total_sec / 60)
-    print(io, "FPLPlaylist($(length(pl.tracks)) tracks, $(mins) min)")
-end
+total_minutes(pl::FPLPlaylist) = round(Int, sum(t -> t.duration, pl.tracks; init = 0.0) / 60)
+
+Base.show(io::IO, pl::FPLPlaylist) = print(io, "FPLPlaylist($(length(pl)) tracks, $(total_minutes(pl)) min)")
 
 function Base.show(io::IO, ::MIME"text/plain", pl::FPLPlaylist)
-    total_sec = sum(t.duration for t in pl.tracks; init = 0.0)
-    mins = round(Int, total_sec / 60)
-    println(io, "FPLPlaylist ($(length(pl.tracks)) tracks, $(mins) min):")
+    println(io, "FPLPlaylist ($(length(pl)) tracks, $(total_minutes(pl)) min):")
     for (i, t) in enumerate(first(pl.tracks, 10))
         title = something(first_tag(t, "TITLE"), last(split(t.path, ('/', '\\'))))
         artist = something(first_tag(t, "ARTIST"), "")
@@ -192,7 +192,7 @@ end
 tag_key(p::PoolReader, offset::UInt32) = cached_key(p.tag_keys, uppercase, p, offset)
 info_key(p::PoolReader, offset::UInt32) = cached_key(p.info_keys, lowercase, p, offset)
 
-uri_to_path(uri::String)::String = startswith(uri, "file://") ? uri[8:end] : uri
+uri_to_path(uri::AbstractString) = String(chopprefix(uri, "file://"))
 
 # Decode a track's metadata word block into `tags` and `info`.
 function parse_meta!(tags, info, pool::PoolReader, w::AbstractVector{UInt32})
@@ -277,9 +277,7 @@ function read_fpl(io::IO)
 end
 
 # Read whole file into memory once for fast parsing on network/WSL drives
-function read_fpl(filepath::AbstractString)::FPLPlaylist
-    return read_fpl(IOBuffer(read(filepath)))
-end
+read_fpl(filepath::AbstractString) = read_fpl(IOBuffer(read(filepath)))
 
 # Deduplicating, NUL-terminated string pool for the writer.
 struct PoolWriter
@@ -368,6 +366,21 @@ function write_fpl(io::IO, playlist::FPLPlaylist)
     return nothing
 end
 
-write_fpl(filepath::AbstractString, playlist::FPLPlaylist) = open(io -> write_fpl(io, playlist), filepath, "w")
+# Write to a temporary file next to the target and move it into place, so a failure
+# never leaves a truncated playlist behind.
+function write_fpl(filepath::AbstractString, playlist::FPLPlaylist)
+    tmp, io = mktemp(dirname(abspath(filepath)); cleanup = false)
+    try
+        write_fpl(io, playlist)
+        close(io)
+        chmod(tmp, isfile(filepath) ? filemode(filepath) & 0o777 : 0o644)
+        mv(tmp, filepath; force = true)
+    catch
+        close(io)
+        rm(tmp; force = true)
+        rethrow()
+    end
+    return nothing
+end
 
 end # module
