@@ -1,102 +1,101 @@
 module FoobarPlaylistsAudioTagsExt
 
 using FoobarPlaylists
+using FoobarPlaylists: RG_GAIN_UNSET, RG_PEAK_UNSET, unix_to_filetime
 using AudioTags
 
-function parse_rg_db(vals::Vector{String})::Float32
-    isempty(vals) && return NaN32
+# ReplayGain values: a missing value, an empty list or an unparsable string is "unset".
+parse_rg_gain(::Nothing) = RG_GAIN_UNSET
+function parse_rg_gain(vals::AbstractVector{<:AbstractString})
+    isempty(vals) && return RG_GAIN_UNSET
     s = replace(strip(first(vals)), r"\s*dB$"i => "")
-    v = tryparse(Float32, s)
-    return isnothing(v) ? -1000.0f0 : v
+    return something(tryparse(Float32, s), RG_GAIN_UNSET)
 end
 
-function parse_rg_peak(vals::Vector{String})::Float32
-    isempty(vals) && return NaN32
-    v = tryparse(Float32, strip(first(vals)))
-    return isnothing(v) ? -1.0f0 : v
+parse_rg_peak(::Nothing) = RG_PEAK_UNSET
+function parse_rg_peak(vals::AbstractVector{<:AbstractString})
+    isempty(vals) && return RG_PEAK_UNSET
+    return something(tryparse(Float32, strip(first(vals))), RG_PEAK_UNSET)
 end
 
-function codec_from_ext(path::AbstractString)::String
-    ext = lowercase(splitext(path)[2])
-    return ext == ".flac" ? "FLAC" :
-           ext == ".mp3"  ? "MP3"  :
-           ext in (".m4a", ".mp4") ? "AAC" :
-           ext == ".opus" ? "Opus" :
-           ext == ".ogg"  ? "Vorbis" :
-           ext == ".wav"  ? "PCM" :
-           ext in (".aiff", ".aif", ".aifc") ? "AIFF" : ""
-end
+const CODECS = Dict(
+    ".flac" => "FLAC", ".mp3" => "MP3", ".m4a" => "AAC", ".mp4" => "AAC",
+    ".opus" => "Opus", ".ogg" => "Vorbis", ".wav" => "PCM",
+    ".aiff" => "AIFF", ".aif" => "AIFF", ".aifc" => "AIFF",
+)
+codec_from_ext(path::AbstractString) = get(CODECS, lowercase(splitext(path)[2]), "")
 
-function FoobarPlaylists.FPLTrack(entry::AudioFileEntry; windows_paths::Bool = true)::FPLTrack
-    isnothing(entry.tag) && error("Cannot convert AudioFileEntry with error: $(entry.error)")
+set_tag!(tags, key, ::Nothing) = tags
+set_tag!(tags, key, value) = (tags[key] = [string(value)]; tags)
+
+function FoobarPlaylists.FPLTrack(entry::AudioFileEntry; windows_paths::Bool = true)
     tag = entry.tag
+    isnothing(tag) && throw(ArgumentError("cannot convert $(entry.path) to FPLTrack: $(entry.error)"))
 
-    # Build primary metadata dictionary
+    # Primary metadata
     tags = Dict{String, Vector{String}}()
-    !isnothing(tag.title)       && (tags["TITLE"] = [tag.title])
-    !isnothing(tag.artist)      && (tags["ARTIST"] = [tag.artist])
-    !isnothing(tag.album)       && (tags["ALBUM"] = [tag.album])
-    !isnothing(tag.albumartist) && (tags["ALBUM ARTIST"] = [tag.albumartist])
-    !isnothing(tag.year)        && (tags["DATE"] = [tag.year])
-    !isnothing(tag.genre)       && (tags["GENRE"] = [tag.genre])
-    !isnothing(tag.track)       && (tags["TRACKNUMBER"] = [string(tag.track)])
-    !isnothing(tag.track_total) && (tags["TOTALTRACKS"] = [string(tag.track_total)])
-    !isnothing(tag.disc)        && (tags["DISCNUMBER"] = [string(tag.disc)])
-    !isnothing(tag.disc_total)  && (tags["TOTALDISCS"] = [string(tag.disc_total)])
+    set_tag!(tags, "TITLE", tag.title)
+    set_tag!(tags, "ARTIST", tag.artist)
+    set_tag!(tags, "ALBUM", tag.album)
+    set_tag!(tags, "ALBUM ARTIST", tag.albumartist)
+    set_tag!(tags, "DATE", tag.year)
+    set_tag!(tags, "GENRE", tag.genre)
+    set_tag!(tags, "TRACKNUMBER", tag.track)
+    set_tag!(tags, "TOTALTRACKS", tag.track_total)
+    set_tag!(tags, "DISCNUMBER", tag.disc)
+    set_tag!(tags, "TOTALDISCS", tag.disc_total)
 
+    # Extra tags, with keys normalised so lookups below are case-insensitive
     for (k, vals) in tag.extra
         uk = uppercase(strip(k))
         uk == "ALBUMARTIST" && (uk = "ALBUM ARTIST")
-        haskey(tags, uk) || (tags[uk] = copy(vals))
+        haskey(tags, uk) || (tags[uk] = String[v for v in vals])
     end
 
-    # Extract ReplayGain fields if present in extra tags
-    rg_tg = parse_rg_db(get(tag.extra, "REPLAYGAIN_TRACK_GAIN", String[]))
-    rg_ag = parse_rg_db(get(tag.extra, "REPLAYGAIN_ALBUM_GAIN", String[]))
-    rg_tp = parse_rg_peak(get(tag.extra, "REPLAYGAIN_TRACK_PEAK", String[]))
-    rg_ap = parse_rg_peak(get(tag.extra, "REPLAYGAIN_ALBUM_PEAK", String[]))
-
-    # Populate secondary technical info fields
+    # Secondary technical info
     info = Dict{String, String}()
-    tag.bitrate > 0    && (info["bitrate"] = string(round(Int, tag.bitrate)))
+    tag.bitrate > 0 && (info["bitrate"] = string(round(Int, tag.bitrate)))
     tag.samplerate > 0 && (info["samplerate"] = string(tag.samplerate))
-    tag.channels > 0   && (info["channels"] = string(tag.channels))
+    tag.channels > 0 && (info["channels"] = string(tag.channels))
     codec = codec_from_ext(entry.path)
-    !isempty(codec)    && (info["codec"] = codec)
+    isempty(codec) || (info["codec"] = codec)
 
     # Convert WSL path to Windows path + file:// URI if requested
-    out_path = windows_paths ? wsl_to_windows_path(abspath(entry.path)) : abspath(entry.path)
-    uri = startswith(out_path, "file://") ? out_path : "file://" * out_path
+    abs_path = abspath(entry.path)
+    out_path = windows_paths ? wsl_to_windows_path(abs_path) : abs_path
 
-    # Stat file on disk for size & Windows FILETIME timestamp
+    # File size and Windows FILETIME timestamp
     st = stat(entry.path)
-    fsize = UInt64(max(0, st.size))
-    tstamp = FoobarPlaylists.unix_to_filetime(st.mtime)
 
     return FPLTrack(
-        uri = uri,
+        uri = "file://" * out_path,
         path = out_path,
-        filesize = fsize,
-        timestamp = tstamp,
+        filesize = UInt64(max(0, st.size)),
+        timestamp = unix_to_filetime(st.mtime),
         duration = tag.duration,
-        rg_track_gain = rg_tg,
-        rg_album_gain = rg_ag,
-        rg_track_peak = rg_tp,
-        rg_album_peak = rg_ap,
+        rg_track_gain = parse_rg_gain(get(tags, "REPLAYGAIN_TRACK_GAIN", nothing)),
+        rg_album_gain = parse_rg_gain(get(tags, "REPLAYGAIN_ALBUM_GAIN", nothing)),
+        rg_track_peak = parse_rg_peak(get(tags, "REPLAYGAIN_TRACK_PEAK", nothing)),
+        rg_album_peak = parse_rg_peak(get(tags, "REPLAYGAIN_ALBUM_PEAK", nothing)),
         tags = tags,
-        info = info
+        info = info,
     )
 end
 
-function FoobarPlaylists.FPLPlaylist(entries::AbstractVector{AudioFileEntry}; windows_paths::Bool = true)::FPLPlaylist
-    valid = filter(e -> isnothing(e.error) && !isnothing(e.tag), entries)
-    tracks = [FPLTrack(e; windows_paths = windows_paths) for e in valid]
+"""
+    FPLPlaylist(entries::AbstractVector{<:AudioFileEntry}; windows_paths = true)
+
+Build a playlist from `AudioTags.scan_tags` results. Entries that failed to scan
+(non-`nothing` `error` or missing `tag`) are skipped.
+"""
+function FoobarPlaylists.FPLPlaylist(entries::AbstractVector{<:AudioFileEntry}; windows_paths::Bool = true)
+    tracks = [FPLTrack(e; windows_paths) for e in entries if isnothing(e.error) && !isnothing(e.tag)]
     return FPLPlaylist(tracks)
 end
 
-function FoobarPlaylists.write_fpl(filepath::AbstractString, entries::AbstractVector{AudioFileEntry}; windows_paths::Bool = true)
-    pl = FPLPlaylist(entries; windows_paths = windows_paths)
-    return write_fpl(filepath, pl)
+function FoobarPlaylists.write_fpl(dest::Union{IO, AbstractString}, entries::AbstractVector{<:AudioFileEntry};
+                                   windows_paths::Bool = true)
+    return write_fpl(dest, FPLPlaylist(entries; windows_paths))
 end
 
 end # module
