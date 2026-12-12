@@ -163,17 +163,39 @@ read_le(io::IO, ::Type{T}) where {T} = ltoh(read(io, T))
 
 corrupt(msg) = throw(ArgumentError("corrupt .fpl playlist: " * msg))
 
-function pool_string(pool::Vector{UInt8}, offset::UInt32)
-    start = Int(offset) + 1
-    start > length(pool) && return ""
-    stop = something(findnext(==(0x00), pool, start), length(pool) + 1) - 1
-    return String(pool[start:stop])
+# Reader side of the string pool. Strings are deduplicated in the file, so decoded
+# strings (and normalised keys) are cached by offset and shared between tracks.
+struct PoolReader
+    bytes::Vector{UInt8}
+    strings::Dict{UInt32, String}
+    tag_keys::Dict{UInt32, String}
+    info_keys::Dict{UInt32, String}
 end
+PoolReader(bytes::Vector{UInt8}) = PoolReader(bytes, Dict{UInt32, String}(), Dict{UInt32, String}(), Dict{UInt32, String}())
+
+# Explicit lookup instead of `get!(f, ...)`: the closure allocates on every cache hit.
+function pool_string(p::PoolReader, offset::UInt32)
+    s = get(p.strings, offset, nothing)
+    isnothing(s) || return s
+    bytes = p.bytes
+    start = Int(offset) + 1
+    stop = start > length(bytes) ? start - 1 :
+        something(findnext(==(0x00), bytes, start), length(bytes) + 1) - 1
+    return p.strings[offset] = String(bytes[start:stop])
+end
+
+function cached_key(cache::Dict{UInt32, String}, normalize, p::PoolReader, offset::UInt32)
+    k = get(cache, offset, nothing)
+    isnothing(k) || return k
+    return cache[offset] = normalize(pool_string(p, offset))
+end
+tag_key(p::PoolReader, offset::UInt32) = cached_key(p.tag_keys, uppercase, p, offset)
+info_key(p::PoolReader, offset::UInt32) = cached_key(p.info_keys, lowercase, p, offset)
 
 uri_to_path(uri::String)::String = startswith(uri, "file://") ? uri[8:end] : uri
 
 # Decode a track's metadata word block into `tags` and `info`.
-function parse_meta!(tags, info, pool, w::AbstractVector{UInt32})
+function parse_meta!(tags, info, pool::PoolReader, w::AbstractVector{UInt32})
     n = length(w)
     n >= 3 || corrupt("metadata block has $n words")
     pk, ns, sec = Int(w[1]), Int(w[2]), Int(w[3])
@@ -191,7 +213,7 @@ function parse_meta!(tags, info, pool, w::AbstractVector{UInt32})
     next_key = 1
     for j in 0:(nvals - 1)
         while next_key <= pk && w[2next_key + 2] <= j
-            key = uppercase(pool_string(pool, w[2next_key + 3]))
+            key = tag_key(pool, w[2next_key + 3])
             next_key += 1
         end
         isempty(key) && continue
@@ -199,13 +221,13 @@ function parse_meta!(tags, info, pool, w::AbstractVector{UInt32})
     end
 
     for s in 0:(ns - 1)
-        k = lowercase(pool_string(pool, w[first_sec + 2s]))
+        k = info_key(pool, w[first_sec + 2s])
         isempty(k) || (info[k] = pool_string(pool, w[first_sec + 2s + 1]))
     end
     return nothing
 end
 
-function read_track(io::IO, pool::Vector{UInt8})
+function read_track(io::IO, pool::PoolReader, words::Vector{UInt32})
     flags = read_le(io, UInt32)
     uri = pool_string(pool, read_le(io, UInt32))
     path = uri_to_path(uri)
@@ -222,7 +244,7 @@ function read_track(io::IO, pool::Vector{UInt8})
     rg_album_peak = read_le(io, Float32)
     rg_track_peak = read_le(io, Float32)
 
-    words = Vector{UInt32}(undef, read_le(io, UInt32))
+    resize!(words, read_le(io, UInt32))
     read!(io, words)
     map!(ltoh, words, words)
     parse_meta!(tags, info, pool, words)
@@ -240,14 +262,16 @@ stream's current position.
 function read_fpl(io::IO)
     read(io, 16) == FPL_MAGIC || throw(ArgumentError("not a foobar2000 .fpl playlist (invalid magic header)"))
     pool_size = read_le(io, UInt32)
-    pool = read(io, pool_size)
-    length(pool) == pool_size || corrupt("truncated string pool")
+    pool_bytes = read(io, pool_size)
+    length(pool_bytes) == pool_size || corrupt("truncated string pool")
+    pool = PoolReader(pool_bytes)
 
     track_count = read_le(io, UInt32)
     tracks = FPLTrack[]
     sizehint!(tracks, min(track_count, 1 << 16))   # count is untrusted
+    words = UInt32[]                               # scratch buffer reused per track
     for _ in 1:track_count
-        push!(tracks, read_track(io, pool))
+        push!(tracks, read_track(io, pool, words))
     end
     return FPLPlaylist(tracks)
 end
@@ -265,20 +289,33 @@ end
 PoolWriter() = PoolWriter(IOBuffer(), Dict{String, UInt32}())
 
 function intern!(p::PoolWriter, s::String)
-    return get!(p.offsets, s) do
-        occursin('\0', s) && throw(ArgumentError("strings in .fpl playlists cannot contain NUL: $(repr(s))"))
-        off = position(p.io)
-        off < typemax(UInt32) || throw(ArgumentError(".fpl string pool exceeds 4 GiB"))
-        write(p.io, s, 0x00)
-        UInt32(off)
-    end
+    off = get(p.offsets, s, nothing)
+    isnothing(off) || return off
+    occursin('\0', s) && throw(ArgumentError("strings in .fpl playlists cannot contain NUL: $(repr(s))"))
+    pos = position(p.io)
+    pos < typemax(UInt32) || throw(ArgumentError(".fpl string pool exceeds 4 GiB"))
+    write(p.io, s, 0x00)
+    return p.offsets[s] = UInt32(pos)
 end
 
-# Write one track into `out`, interning its strings. `words`/`vals` are scratch buffers.
-function write_track!(out::IO, pool::PoolWriter, t::FPLTrack, words::Vector{UInt32}, vals::Vector{UInt32})
+# Scratch buffers reused across tracks by the writer.
+struct WriteBuffers
+    head::Vector{UInt32}   # fixed-size track header as 32-bit words
+    words::Vector{UInt32}  # metadata block
+    vals::Vector{UInt32}   # primary value offsets
+    keys::Vector{String}   # sorted keys
+end
+WriteBuffers() = WriteBuffers(Vector{UInt32}(undef, 14), UInt32[], UInt32[], String[])
+
+split64(x::UInt64) = (x % UInt32, (x >>> 32) % UInt32)   # low word first (little-endian)
+
+# Write one track into `out`, interning its strings.
+function write_track!(out::IO, pool::PoolWriter, t::FPLTrack, buf::WriteBuffers)
+    (; head, words, vals) = buf
+    ks = buf.keys
     empty!(vals)
     resize!(words, 3)
-    for k in sort!(collect(keys(t.tags)))
+    for k in sort!(append!(empty!(ks), keys(t.tags)))
         vs = t.tags[k]
         isempty(vs) && continue
         push!(words, length(vals), intern!(pool, k))
@@ -290,15 +327,25 @@ function write_track!(out::IO, pool::PoolWriter, t::FPLTrack, words::Vector{UInt
     push!(words, length(vals))
     append!(words, vals)
     sec = length(words) - 3
-    for k in sort!(collect(keys(t.info)))
+    for k in sort!(append!(empty!(ks), keys(t.info)))
         push!(words, intern!(pool, k), intern!(pool, t.info[k]))
     end
     words[1], words[2], words[3] = pk, length(t.info), sec
 
-    write(out, htol(WRITE_FLAGS), htol(intern!(pool, t.uri)), htol(t.subsong),
-          htol(t.filesize), htol(t.timestamp), htol(t.duration),
-          htol(t.rg_album_gain), htol(t.rg_track_gain), htol(t.rg_album_peak), htol(t.rg_track_peak),
-          htol(UInt32(length(words))))
+    # Pack the fixed header into one word buffer: writing scalars to an IO one by one
+    # boxes each of them.
+    head[1] = WRITE_FLAGS
+    head[2] = intern!(pool, t.uri)
+    head[3] = t.subsong
+    head[4], head[5] = split64(t.filesize)
+    head[6], head[7] = split64(t.timestamp)
+    head[8], head[9] = split64(reinterpret(UInt64, t.duration))
+    head[10] = reinterpret(UInt32, t.rg_album_gain)
+    head[11] = reinterpret(UInt32, t.rg_track_gain)
+    head[12] = reinterpret(UInt32, t.rg_album_peak)
+    head[13] = reinterpret(UInt32, t.rg_track_peak)
+    head[14] = length(words)
+    write(out, map!(htol, head, head))
     write(out, map!(htol, words, words))
     return nothing
 end
@@ -311,9 +358,9 @@ Serialize an `FPLPlaylist` into foobar2000's binary `.fpl` format.
 function write_fpl(io::IO, playlist::FPLPlaylist)
     pool = PoolWriter()
     body = IOBuffer()
-    words, vals = UInt32[], UInt32[]
+    buf = WriteBuffers()
     for t in playlist.tracks
-        write_track!(body, pool, t, words, vals)
+        write_track!(body, pool, t, buf)
     end
     pool_bytes = take!(pool.io)
     write(io, FPL_MAGIC, htol(UInt32(length(pool_bytes))), pool_bytes,
