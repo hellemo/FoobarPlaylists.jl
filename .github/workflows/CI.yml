@@ -11,6 +11,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # AudioTags is unregistered and its repo uses SHA-256 objects, which Pkg's
+  # LibGit2 cannot clone: clone with the git CLI and `Pkg.develop` the path.
+  AUDIOTAGS_URL: https://github.com/hellemo/AudioTags.jl
+
 jobs:
   test:
     name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }}
@@ -34,11 +39,14 @@ jobs:
           version: ${{ matrix.version }}
           arch: ${{ matrix.arch }}
       - uses: julia-actions/cache@v2
-      - name: Install unregistered test dependencies
+      - name: Set up test environment
+        shell: bash
         run: |
-          julia --project=. -e '
+          git clone --depth 1 "$AUDIOTAGS_URL" "$RUNNER_TEMP/AudioTags.jl"
+          julia --project=test -e '
             using Pkg
-            Pkg.add(url="https://github.com")
-          '
-      - uses: julia-actions/julia-buildpkg@v1
-      - uses: julia-actions/julia-runtest@v1
+            Pkg.develop([PackageSpec(path = pwd()), PackageSpec(path = ARGS[1])])
+            Pkg.instantiate()' "$RUNNER_TEMP/AudioTags.jl"
+      - name: Run tests
+        shell: bash
+        run: julia --project=test --check-bounds=yes --depwarn=yes test/runtests.jl

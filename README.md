@@ -1,6 +1,6 @@
 # FoobarPlaylists.jl
 
-[![CI](https://github.com)](https://github.com)
+[![CI](https://github.com/hellemo/FoobarPlaylists.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/hellemo/FoobarPlaylists.jl/actions/workflows/CI.yml)
 
 A fast, **zero-dependency, pure-Julia** library for reading and writing **foobar2000 binary `.fpl` playlists**, including deduplicated UTF-8 string pools, cached metadata tags, ReplayGain values, technical stream info, and Windows ↔ WSL path helpers.
 
@@ -16,7 +16,7 @@ A fast, **zero-dependency, pure-Julia** library for reading and writing **foobar
 
 ```julia
 using Pkg
-Pkg.add(url="https://github.com")
+Pkg.add(url="https://github.com/hellemo/FoobarPlaylists.jl")
 ```
 
 ## Quick Start
@@ -64,18 +64,31 @@ When `AudioTags.jl` is also loaded, `FoobarPlaylistsAudioTagsExt` activates auto
 using AudioTags
 using FoobarPlaylists
 
-entries = scan_tags("/mnt/c/Users/larsh/Music/Album")
+entries = scan_tags("/mnt/c/Users/me/Music/Album")
 sort!(entries; by = e -> (something(e.tag.disc, 1), something(e.tag.track, 0), e.path))
 
 # Automatically translates `/mnt/c/...` paths to `file://C:\...` URIs
-write_fpl("/mnt/c/Users/larsh/Desktop/album.fpl", entries)
+write_fpl("/mnt/c/Users/me/Desktop/album.fpl", entries)
 ```
 
 ## API Reference
 
-* `read_fpl(path_or_io) -> FPLPlaylist`: Parse a foobar2000 binary `.fpl` file or `IO` stream.
-* `write_fpl(filepath, playlist::FPLPlaylist)`: Serialize an `FPLPlaylist` into a valid foobar2000 `.fpl` file.
-* `write_fpl(filepath, entries::AbstractVector{AudioFileEntry}; windows_paths=true)`: *(Requires `AudioTags`)* Convert scanned audio files directly into an `.fpl` playlist.
-* `wsl_to_windows_path(path) -> String`: Convert `/mnt/c/...` paths to `C:\...`.
-* `windows_to_wsl_path(path) -> String`: Convert `C:\...` paths to `/mnt/c/...`.
+* `FPLTrack(; uri, path, ...)`: One playlist entry. Tag keys are normalised to upper case and info keys to lower case; unset ReplayGain values are `-1000` (gain) / `-1` (peak).
+* `FPLPlaylist(tracks)`: An `AbstractVector{FPLTrack}`.
+* `read_fpl(path_or_io) -> FPLPlaylist`: Parse a foobar2000 binary `.fpl` file or `IO` stream (from its current position).
+* `write_fpl(path_or_io, playlist::FPLPlaylist)`: Serialize an `FPLPlaylist` into a foobar2000 `.fpl` file or `IO`. Writing to a path is atomic.
+* `write_fpl(path_or_io, entries::AbstractVector{<:AudioFileEntry}; windows_paths=true)`: *(Requires `AudioTags`)* Convert scanned audio files directly into an `.fpl` playlist.
+* `FPLPlaylist(entries::AbstractVector{<:AudioFileEntry}; windows_paths=true)`: *(Requires `AudioTags`)* Build the playlist without writing it.
+* `wsl_to_windows_path(path) -> String`: Convert `/mnt/c/...` paths to `C:\...`; other paths are returned unchanged.
+* `windows_to_wsl_path(path) -> String`: Convert `C:\...` (or `C:/...`) paths to `/mnt/c/...`; other paths, including UNC paths, are returned unchanged.
+
+## Development
+
+Tests use [TestItems.jl](https://github.com/julia-vscode/TestItems.jl). `AudioTags` is unregistered, and its repository uses SHA-256 git objects that Pkg cannot clone, so set up the test environment once with a local checkout:
+
+```sh
+git clone https://github.com/hellemo/AudioTags.jl ../AudioTags.jl
+julia --project=test -e 'using Pkg; Pkg.develop([PackageSpec(path="."), PackageSpec(path="../AudioTags.jl")])'
+julia --project=test test/runtests.jl
+```
 # FoobarPlaylists.jl
