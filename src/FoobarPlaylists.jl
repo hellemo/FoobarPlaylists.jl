@@ -2,22 +2,35 @@ module FoobarPlaylists
 
 export FPLTrack, FPLPlaylist, read_fpl, write_fpl, wsl_to_windows_path, windows_to_wsl_path
 
-# Convert WSL path "/mnt/c/Users/..." -> "C:\\Users\\..."
-function wsl_to_windows_path(path::AbstractString)::String
-    m = match(r"^/mnt/([a-zA-Z])/(.*)$", path)
+"""
+    wsl_to_windows_path(path) -> String
+
+Convert a WSL drive path (`/mnt/c/Users/...`, or just `/mnt/c`) to a Windows path
+(`C:\\Users\\...`). Any other path, including WSL-internal paths such as
+`/home/...` that are only reachable from Windows via `\\\\wsl\$\\...` UNC
+paths, is returned unchanged.
+"""
+function wsl_to_windows_path(path::AbstractString)
+    m = match(r"^/mnt/([a-zA-Z])(?:/(.*))?$"s, path)
     isnothing(m) && return String(path)
-    drive = uppercase(m.captures[1])
-    rest = replace(m.captures[2], '/' => '\\')
-    return "$(drive):\\$(rest)"
+    drive = uppercase(m[1]::AbstractString)
+    rest = something(m[2], "")
+    return string(drive, ":\\", replace(rest, '/' => '\\'))
 end
 
-# Convert Windows path "C:\\Users\\..." -> "/mnt/c/Users/..."
-function windows_to_wsl_path(path::AbstractString)::String
-    m = match(r"^([a-zA-Z]):\\(.*)$", path)
+"""
+    windows_to_wsl_path(path) -> String
+
+Convert a Windows drive path (`C:\\Users\\...`, `C:/Users/...` or just `C:`) to its
+WSL mount path (`/mnt/c/Users/...`). Any other path, including UNC paths, is
+returned unchanged.
+"""
+function windows_to_wsl_path(path::AbstractString)
+    m = match(r"^([a-zA-Z]):(?:[\\/](.*))?$"s, path)
     isnothing(m) && return String(path)
-    drive = lowercase(m.captures[1])
-    rest = replace(m.captures[2], '\\' => '/')
-    return "/mnt/$(drive)/$(rest)"
+    drive = lowercase(m[1]::AbstractString)
+    rest = something(m[2], "")
+    return isempty(rest) ? "/mnt/$drive" : string("/mnt/", drive, '/', replace(rest, '\\' => '/'))
 end
 
 # Convert Unix epoch seconds to Windows FILETIME (100-ns ticks since Jan 1, 1601)

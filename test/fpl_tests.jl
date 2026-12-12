@@ -8,6 +8,19 @@
     @test windows_to_wsl_path("C:\\Users\\example\\Music\\song.flac") == "/mnt/c/Users/example/Music/song.flac"
     @test windows_to_wsl_path("E:\\Archive\\test.wav") == "/mnt/e/Archive/test.wav"
     @test windows_to_wsl_path("/already/posix.ogg") == "/already/posix.ogg"
+
+    # Drive roots, forward slashes, and paths that are left alone
+    @test wsl_to_windows_path("/mnt/c") == "C:\\"
+    @test wsl_to_windows_path("/mnt/c/") == "C:\\"
+    @test wsl_to_windows_path("/mnt/wsl/x") == "/mnt/wsl/x"
+    @test windows_to_wsl_path("C:/Users/me/a.flac") == "/mnt/c/Users/me/a.flac"
+    @test windows_to_wsl_path("C:\\") == "/mnt/c"
+    @test windows_to_wsl_path("C:") == "/mnt/c"
+    @test windows_to_wsl_path("\\\\server\\share\\a.flac") == "\\\\server\\share\\a.flac"
+    @test windows_to_wsl_path(SubString("xD:\\a", 2)) == "/mnt/d/a"
+    for p in ("/mnt/e/Música/01 – a.flac", "/mnt/c")
+        @test windows_to_wsl_path(wsl_to_windows_path(p)) == p
+    end
 end
 
 @testitem "write_fpl & read_fpl binary round-trip" begin
