@@ -271,3 +271,53 @@ end
         @test readdir(dir) == ["p.fpl"]       # no temporary files left behind
     end
 end
+
+@testitem "real foobar2000 playlists (local only)" begin
+    using FoobarPlaylists
+
+    # Real-world .fpl files are kept out of git (see .gitignore). Put them in
+    # `playlists/` at the package root, or point FPL_TEST_DIR at a folder.
+    dir = get(ENV, "FPL_TEST_DIR", joinpath(pkgdir(FoobarPlaylists), "playlists"))
+    files = isdir(dir) ? filter(endswith(".fpl"), readdir(dir; join = true)) : String[]
+    if isempty(files)
+        @info "No local .fpl files in $dir; skipping real-playlist tests"
+    end
+
+    fields(t) = Tuple(getfield(t, k) for k in fieldnames(FPLTrack))
+    unset_or(lo, hi, sentinel) = x -> x == sentinel || lo <= x <= hi
+
+    for f in files
+        io = IOBuffer(read(f))
+        pl = read_fpl(io)
+        @test eof(io)                         # every byte accounted for
+        @test !isempty(pl)
+        @test all(t -> startswith(t.uri, "file://") || !isempty(t.uri), pl)
+
+        # ReplayGain slots: gains in dB, peaks as linear amplitude
+        @test all(unset_or(-30, 30, FoobarPlaylists.RG_GAIN_UNSET), (t.rg_album_gain for t in pl))
+        @test all(unset_or(-30, 30, FoobarPlaylists.RG_GAIN_UNSET), (t.rg_track_gain for t in pl))
+        @test all(unset_or(0, 4, FoobarPlaylists.RG_PEAK_UNSET), (t.rg_album_peak for t in pl))
+        @test all(unset_or(0, 4, FoobarPlaylists.RG_PEAK_UNSET), (t.rg_track_peak for t in pl))
+
+        # Album vs track order: within an album the album gain is (mostly) constant,
+        # the track gain is not.
+        albums = Dict{Tuple{String, String}, Vector{FPLTrack}}()
+        for t in pl
+            haskey(t.tags, "ALBUM") && t.rg_album_gain != FoobarPlaylists.RG_GAIN_UNSET || continue
+            key = (first(t.tags["ALBUM"]), first(get(t.tags, "ALBUM ARTIST", [""])))
+            push!(get!(Vector{FPLTrack}, albums, key), t)
+        end
+        multi = [g for g in values(albums) if length(unique(t -> t.rg_track_gain, g)) > 1]
+        if !isempty(multi)
+            n_const(field) = count(g -> allequal(getfield.(g, field)), multi)
+            @test n_const(:rg_album_gain) > n_const(:rg_track_gain)
+        end
+
+        # read -> write -> read is lossless
+        out = IOBuffer()
+        write_fpl(out, pl)
+        pl2 = read_fpl(seekstart(out))
+        @test length(pl2) == length(pl)
+        @test all(fields(a) == fields(b) for (a, b) in zip(pl, pl2))
+    end
+end

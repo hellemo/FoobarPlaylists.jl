@@ -1,1 +1,3 @@
 Manifest.toml
+# Local real-world .fpl files; never commit
+/playlists/

@@ -145,7 +145,10 @@ function Base.show(io::IO, ::MIME"text/plain", pl::FPLPlaylist)
 end
 
 # ---------------------------------------------------------------------------
-# Binary layout (little-endian), following foobar2000's playlist format:
+# Binary layout (little-endian) of foobar2000 playlists. Verified against 16 real
+# foobar2000-written files (1640 tracks): word counts, key pairs, the value-count
+# word and the ReplayGain order (album gain, track gain, album peak, track peak).
+# Tracks without FLAG_HAS_INFO did not occur in those files.
 #
 #   magic[16]  pool_size::UInt32  pool[pool_size]  track_count::UInt32  track*
 #
@@ -168,8 +171,8 @@ end
 # ---------------------------------------------------------------------------
 
 const FLAG_HAS_INFO = 0x00000001
-# Flags written for every track: bit 0 = extended info present. Bit 4 is kept from
-# the original writer; its meaning is not documented.
+# Flags written for every track: bit 0 = extended info present. Every track in the
+# real files checked has 0x11; the meaning of bit 4 is not documented.
 const WRITE_FLAGS = 0x00000011
 
 read_le(io::IO, ::Type{T}) where {T} = ltoh(read(io, T))
