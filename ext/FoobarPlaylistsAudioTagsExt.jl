@@ -33,7 +33,7 @@ function FoobarPlaylists.FPLTrack(entry::AudioFileEntry; windows_paths::Bool = t
     isnothing(tag) && throw(ArgumentError("cannot convert $(entry.path) to FPLTrack: $(entry.error)"))
 
     # Primary metadata
-    tags = Dict{String, Vector{String}}()
+    tags = FieldDict{Vector{String}}()
     set_tag!(tags, "TITLE", tag.title)
     set_tag!(tags, "ARTIST", tag.artist)
     set_tag!(tags, "ALBUM", tag.album)
@@ -45,15 +45,15 @@ function FoobarPlaylists.FPLTrack(entry::AudioFileEntry; windows_paths::Bool = t
     set_tag!(tags, "DISCNUMBER", tag.disc)
     set_tag!(tags, "TOTALDISCS", tag.disc_total)
 
-    # Extra tags, with keys normalised so lookups below are case-insensitive
+    # Extra tags keep their original case; FieldDict lookups ignore case
     for (k, vals) in tag.extra
-        uk = uppercase(strip(k))
-        uk == "ALBUMARTIST" && (uk = "ALBUM ARTIST")
-        haskey(tags, uk) || (tags[uk] = String[v for v in vals])
+        key = String(strip(k))
+        FoobarPlaylists.ci_isequal(key, "ALBUMARTIST") && (key = "ALBUM ARTIST")
+        haskey(tags, key) || (tags[key] = String[v for v in vals])
     end
 
     # Secondary technical info
-    info = Dict{String, String}()
+    info = FieldDict{String}()
     tag.bitrate > 0 && (info["bitrate"] = string(round(Int, tag.bitrate)))
     tag.samplerate > 0 && (info["samplerate"] = string(tag.samplerate))
     tag.channels > 0 && (info["channels"] = string(tag.channels))

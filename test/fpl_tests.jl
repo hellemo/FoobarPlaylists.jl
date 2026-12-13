@@ -238,7 +238,8 @@ end
     t = FPLTrack(uri = "file://C:\\x\\Song.flac", path = "C:\\x\\Song.flac", rg_track_gain = NaN,
                  tags = Dict("Title" => ["a"], "TITLE" => ["b"]), info = Dict("Codec" => "FLAC"))
     @test sort(t.tags["TITLE"]) == ["a", "b"]
-    @test t.info == Dict("codec" => "FLAC")
+    @test length(t.tags) == 1
+    @test t.info["codec"] == "FLAC" && collect(keys(t.info)) == ["Codec"]
     @test t.rg_track_gain == FoobarPlaylists.RG_GAIN_UNSET
     @test_throws ArgumentError FPLTrack(uri = "u", path = "p", info = Dict("Codec" => "A", "codec" => "B"))
 
@@ -283,7 +284,9 @@ end
         @info "No local .fpl files in $dir; skipping real-playlist tests"
     end
 
-    fields(t) = Tuple(getfield(t, k) for k in fieldnames(FPLTrack))
+    # Exact comparison: FieldDicts as ordered pairs, so key case and order count
+    exact(x) = x isa FieldDict ? collect(x) : x
+    fields(t) = Tuple(exact(getfield(t, k)) for k in fieldnames(FPLTrack))
     unset_or(lo, hi, sentinel) = x -> x == sentinel || lo <= x <= hi
 
     for f in files
@@ -320,4 +323,36 @@ end
         @test length(pl2) == length(pl)
         @test all(fields(a) == fields(b) for (a, b) in zip(pl, pl2))
     end
+end
+
+@testitem "FieldDict: case-insensitive keys that keep their case" begin
+    using FoobarPlaylists
+
+    d = FieldDict("title" => "a", "Artist" => "b")
+    @test d isa AbstractDict{String, String}
+    @test d["TITLE"] == "a" && d["artist"] == "b" && get(d, "ALBUM", nothing) === nothing
+    @test haskey(d, "Title") && !haskey(d, :title)
+    @test collect(keys(d)) == ["title", "Artist"]            # insertion order, original case
+    d["TITLE"] = "c"                                          # overwrite keeps first spelling
+    @test collect(d) == ["title" => "c", "Artist" => "b"]
+    @test get!(d, "ALBUM", "x") == "x" && collect(keys(d))[end] == "ALBUM"
+    @test pop!(d, "album") == "x" && length(d) == 2
+    @test delete!(copy(d), "ARTIST") |> length == 1 && length(d) == 2
+    @test d == FieldDict("TITLE" => "c", "artist" => "b")     # == ignores case and order
+    @test hash(d) == hash(FieldDict("ARTIST" => "b", "Title" => "c"))
+    @test_throws KeyError d["missing"]
+    @test filter(p -> p.second == "b", d) == FieldDict("Artist" => "b")
+    @test FieldDict("Ä" => 1)["ä"] == 1                       # Unicode case folding
+
+    # Key case survives a read/write round trip; lookups ignore case
+    t = FPLTrack(uri = "file://C:\\a.flac", path = "C:\\a.flac",
+                 tags = Dict("title" => ["x"], "MusicBrainz Album Id" => ["m"], "TDJ_ALBUM" => ["y"]),
+                 info = Dict("codec" => "FLAC", "Encoding" => "lossless"))
+    io = IOBuffer()
+    write_fpl(io, FPLPlaylist([t]))
+    r = read_fpl(seekstart(io))[1]
+    @test collect(keys(r.tags)) == ["MusicBrainz Album Id", "TDJ_ALBUM", "title"]   # sorted ignoring case
+    @test r.tags["TITLE"] == ["x"] && r.tags["musicbrainz album id"] == ["m"]
+    @test collect(keys(r.info)) == ["codec", "Encoding"]
+    @test r.tags == t.tags && r.info == t.info
 end

@@ -1,6 +1,6 @@
 module FoobarPlaylists
 
-export FPLTrack, FPLPlaylist, read_fpl, write_fpl, wsl_to_windows_path, windows_to_wsl_path
+export FPLTrack, FPLPlaylist, FieldDict, read_fpl, write_fpl, wsl_to_windows_path, windows_to_wsl_path
 
 """
     wsl_to_windows_path(path) -> String
@@ -50,28 +50,131 @@ const RG_PEAK_UNSET = -1.0f0
 
 unset_if_nan(x::Real, sentinel::Float32) = (y = Float32(x); ifelse(isnan(y), sentinel, y))
 
-is_upper_key(k::AbstractString) = !any(islowercase, k)
-is_lower_key(k::AbstractString) = !any(isuppercase, k)
+# Case-insensitive comparison of field names (foobar2000 compares them ignoring
+# case), without allocating lower-cased copies.
+fold(c::AbstractChar) = isvalid(c) ? lowercase(c) : c
+function ci_cmp(a::AbstractString, b::AbstractString)
+    ia, ib = iterate(a), iterate(b)
+    while !isnothing(ia) && !isnothing(ib)
+        ca, cb = fold(ia[1]), fold(ib[1])
+        ca == cb || return ifelse(ca < cb, -1, 1)
+        ia, ib = iterate(a, ia[2]), iterate(b, ib[2])
+    end
+    return isnothing(ia) ? (isnothing(ib) ? 0 : -1) : 1
+end
+ci_isequal(a::AbstractString, b::AbstractString) = ci_cmp(a, b) == 0
+ci_isless(a::AbstractString, b::AbstractString) = ci_cmp(a, b) < 0
 
-# Tag keys are case-insensitive in foobar2000 and stored upper-case; values of keys
-# differing only in case are merged.
+"""
+    FieldDict{V} <: AbstractDict{String, V}
+
+Insertion-ordered dictionary with case-insensitive `String` keys that keeps the
+spelling a key was first stored with, matching how foobar2000 treats field names:
+`d["TITLE"]` finds a key stored as `"title"`, and writing the playlist keeps
+`"title"`. Lookups are a linear scan, which is fast for the few dozen fields a
+track has.
+
+`==` between two `FieldDict`s ignores key case; comparing with another
+`AbstractDict` uses that dictionary's (case-sensitive) lookups.
+"""
+struct FieldDict{V} <: AbstractDict{String, V}
+    keys::Vector{String}
+    vals::Vector{V}
+end
+FieldDict{V}() where {V} = FieldDict{V}(String[], V[])
+function FieldDict{V}(kvs) where {V}
+    d = FieldDict{V}()
+    for (k, v) in kvs
+        d[k] = v
+    end
+    return d
+end
+FieldDict(kvs::Pair{<:AbstractString, V}...) where {V} = FieldDict{V}(kvs)
+
+function keyindex(d::FieldDict, k::AbstractString)
+    ks = d.keys
+    for i in eachindex(ks)
+        ci_isequal(ks[i], k) && return i
+    end
+    return 0
+end
+keyindex(::FieldDict, _) = 0
+
+Base.length(d::FieldDict) = length(d.keys)
+Base.iterate(d::FieldDict, i::Int = 1) = i > length(d) ? nothing : (d.keys[i] => d.vals[i], i + 1)
+Base.haskey(d::FieldDict, k) = keyindex(d, k) != 0
+Base.get(d::FieldDict, k, default) = (i = keyindex(d, k); iszero(i) ? default : d.vals[i])
+function Base.get(f::Base.Callable, d::FieldDict, k)
+    i = keyindex(d, k)
+    return iszero(i) ? f() : d.vals[i]
+end
+function Base.getindex(d::FieldDict, k)
+    i = keyindex(d, k)
+    iszero(i) && throw(KeyError(k))
+    return d.vals[i]
+end
+function Base.setindex!(d::FieldDict{V}, v, k::AbstractString) where {V}
+    i = keyindex(d, k)
+    if iszero(i)
+        push!(d.keys, String(k))
+        push!(d.vals, v)
+    else
+        d.vals[i] = v
+    end
+    return d
+end
+function Base.get!(f::Base.Callable, d::FieldDict, k::AbstractString)
+    i = keyindex(d, k)
+    iszero(i) || return d.vals[i]
+    v = f()
+    push!(d.keys, String(k))
+    push!(d.vals, v)
+    return v
+end
+Base.get!(d::FieldDict, k::AbstractString, default) = get!(() -> default, d, k)
+function Base.delete!(d::FieldDict, k)
+    i = keyindex(d, k)
+    iszero(i) || (deleteat!(d.keys, i); deleteat!(d.vals, i))
+    return d
+end
+function Base.pop!(d::FieldDict, k)
+    i = keyindex(d, k)
+    iszero(i) && throw(KeyError(k))
+    deleteat!(d.keys, i)
+    return popat!(d.vals, i)
+end
+Base.empty!(d::FieldDict) = (empty!(d.keys); empty!(d.vals); d)
+Base.copy(d::FieldDict) = FieldDict(copy(d.keys), copy(d.vals))
+Base.empty(::FieldDict, ::Type{String}, ::Type{V}) where {V} = FieldDict{V}()
+# Consistent with case-insensitive `==`: hash the lower-cased keys, order-independently.
+function Base.hash(d::FieldDict, h::UInt)
+    hv = 0x6d35bb51952d5539 % UInt
+    for (k, v) in d
+        hv ⊻= hash(lowercase(k), hash(v))
+    end
+    return hash(hv, h)
+end
+
+const Tags = FieldDict{Vector{String}}
+const Info = FieldDict{String}
+
+# Tags: values of keys that differ only in case are merged under the first spelling.
 function normalize_tags(tags::AbstractDict)
-    tags isa Dict{String, Vector{String}} && all(is_upper_key, keys(tags)) && return tags
-    out = Dict{String, Vector{String}}()
+    tags isa Tags && return tags
+    out = Tags()
     for (k, vals) in tags
-        append!(get!(Vector{String}, out, uppercase(k)), vals)
+        append!(get!(Vector{String}, out, k), vals)
     end
     return out
 end
 
-# Technical info keys are stored lower-case; case-insensitive duplicates are ambiguous.
+# Info: case-insensitive duplicates are ambiguous.
 function normalize_info(info::AbstractDict)
-    info isa Dict{String, String} && all(is_lower_key, keys(info)) && return info
-    out = Dict{String, String}()
+    info isa Info && return info
+    out = Info()
     for (k, v) in info
-        lk = lowercase(k)
-        haskey(out, lk) && throw(ArgumentError("duplicate info key $(repr(lk)) (info keys are case-insensitive)"))
-        out[lk] = v
+        haskey(out, k) && throw(ArgumentError("duplicate info key $(repr(k)) (field names are case-insensitive)"))
+        out[k] = v
     end
     return out
 end
@@ -81,9 +184,9 @@ end
                rg_track_gain, rg_album_gain, rg_track_peak, rg_album_peak,
                tags=Dict(), info=Dict())
 
-One playlist entry. Tag keys are normalised to upper case (values of keys that differ
-only in case are merged) and info keys to lower case (case-insensitive duplicates throw
-an `ArgumentError`). Missing ReplayGain values are `$(RG_GAIN_UNSET)` (gain) and
+One playlist entry. `tags` and `info` are stored as [`FieldDict`](@ref)s: keys keep
+their case but are looked up case-insensitively. Tag keys that differ only in case
+are merged; such duplicates in `info` throw an `ArgumentError`. Missing ReplayGain values are `$(RG_GAIN_UNSET)` (gain) and
 `$(RG_PEAK_UNSET)` (peak); `NaN` is converted to these sentinels.
 """
 Base.@kwdef struct FPLTrack
@@ -97,8 +200,8 @@ Base.@kwdef struct FPLTrack
     rg_album_gain::Float32 = RG_GAIN_UNSET
     rg_track_peak::Float32 = RG_PEAK_UNSET
     rg_album_peak::Float32 = RG_PEAK_UNSET
-    tags::Dict{String, Vector{String}} = Dict{String, Vector{String}}()
-    info::Dict{String, String} = Dict{String, String}()
+    tags::Tags = Tags()
+    info::Info = Info()
 
     function FPLTrack(uri, path, subsong, filesize, timestamp, duration,
                       rg_track_gain, rg_album_gain, rg_track_peak, rg_album_peak, tags, info)
@@ -180,14 +283,12 @@ read_le(io::IO, ::Type{T}) where {T} = ltoh(read(io, T))
 corrupt(msg) = throw(ArgumentError("corrupt .fpl playlist: " * msg))
 
 # Reader side of the string pool. Strings are deduplicated in the file, so decoded
-# strings (and normalised keys) are cached by offset and shared between tracks.
+# strings are cached by offset and shared between tracks.
 struct PoolReader
     bytes::Vector{UInt8}
     strings::Dict{UInt32, String}
-    tag_keys::Dict{UInt32, String}
-    info_keys::Dict{UInt32, String}
 end
-PoolReader(bytes::Vector{UInt8}) = PoolReader(bytes, Dict{UInt32, String}(), Dict{UInt32, String}(), Dict{UInt32, String}())
+PoolReader(bytes::Vector{UInt8}) = PoolReader(bytes, Dict{UInt32, String}())
 
 # Explicit lookup instead of `get!(f, ...)`: the closure allocates on every cache hit.
 function pool_string(p::PoolReader, offset::UInt32)
@@ -200,18 +301,10 @@ function pool_string(p::PoolReader, offset::UInt32)
     return p.strings[offset] = String(bytes[start:stop])
 end
 
-function cached_key(cache::Dict{UInt32, String}, normalize, p::PoolReader, offset::UInt32)
-    k = get(cache, offset, nothing)
-    isnothing(k) || return k
-    return cache[offset] = normalize(pool_string(p, offset))
-end
-tag_key(p::PoolReader, offset::UInt32) = cached_key(p.tag_keys, uppercase, p, offset)
-info_key(p::PoolReader, offset::UInt32) = cached_key(p.info_keys, lowercase, p, offset)
-
 uri_to_path(uri::AbstractString) = String(chopprefix(uri, "file://"))
 
 # Decode a track's metadata word block into `tags` and `info`.
-function parse_meta!(tags, info, pool::PoolReader, w::AbstractVector{UInt32})
+function parse_meta!(tags::Tags, info::Info, pool::PoolReader, w::AbstractVector{UInt32})
     n = length(w)
     n >= 3 || corrupt("metadata block has $n words")
     pk, ns, sec = Int(w[1]), Int(w[2]), Int(w[3])
@@ -225,19 +318,21 @@ function parse_meta!(tags, info, pool::PoolReader, w::AbstractVector{UInt32})
         w[2i + 2] > w[2i] || corrupt("primary key indices not increasing")
     end
 
-    key = ""
+    vals = String[]          # values of the current key; dummy until the first key
+    has_key = false
     next_key = 1
     for j in 0:(nvals - 1)
         while next_key <= pk && w[2next_key + 2] <= j
-            key = tag_key(pool, w[2next_key + 3])
+            key = pool_string(pool, w[2next_key + 3])
+            has_key = !isempty(key)
+            has_key && (vals = get!(Vector{String}, tags, key))
             next_key += 1
         end
-        isempty(key) && continue
-        push!(get!(Vector{String}, tags, key), pool_string(pool, w[first_val + j]))
+        has_key && push!(vals, pool_string(pool, w[first_val + j]))
     end
 
     for s in 0:(ns - 1)
-        k = info_key(pool, w[first_sec + 2s])
+        k = pool_string(pool, w[first_sec + 2s])
         isempty(k) || (info[k] = pool_string(pool, w[first_sec + 2s + 1]))
     end
     return nothing
@@ -248,8 +343,8 @@ function read_track(io::IO, pool::PoolReader, words::Vector{UInt32})
     uri = pool_string(pool, read_le(io, UInt32))
     path = uri_to_path(uri)
     subsong = read_le(io, UInt32)
-    tags = Dict{String, Vector{String}}()
-    info = Dict{String, String}()
+    tags = Tags()
+    info = Info()
     iszero(flags & FLAG_HAS_INFO) && return FPLTrack(; uri, path, subsong, tags, info)
 
     filesize = read_le(io, UInt64)
@@ -317,39 +412,49 @@ struct WriteBuffers
     head::Vector{UInt32}   # fixed-size track header as 32-bit words
     words::Vector{UInt32}  # metadata block
     vals::Vector{UInt32}   # primary value offsets
-    keys::Vector{String}   # sorted keys
+    perm::Vector{Int}      # case-insensitive sort order of a FieldDict's keys
 end
-WriteBuffers() = WriteBuffers(Vector{UInt32}(undef, 14), UInt32[], UInt32[], String[])
+WriteBuffers() = WriteBuffers(Vector{UInt32}(undef, 14), UInt32[], UInt32[], Int[])
+
+# Indices of `d`'s entries in case-insensitive key order (iterating these avoids a
+# linear key lookup per entry).
+sorted_indices!(perm::Vector{Int}, d::FieldDict) = sortperm!(resize!(perm, length(d)), d.keys; lt = ci_isless)
 
 split64(x::UInt64) = (x % UInt32, (x >>> 32) % UInt32)   # low word first (little-endian)
 
-# Write one track into `out`, interning its strings.
+# Write one track into `out`, interning its strings in the order foobar2000 does:
+# uri, tag keys, tag values, then info key/value pairs. Keys are sorted
+# case-insensitively, as in foobar2000-written files.
 function write_track!(out::IO, pool::PoolWriter, t::FPLTrack, buf::WriteBuffers)
-    (; head, words, vals) = buf
-    ks = buf.keys
+    (; head, words, vals, perm) = buf
+    tags, info = t.tags, t.info
+    uri = intern!(pool, t.uri)
     empty!(vals)
     resize!(words, 3)
-    for k in sort!(append!(empty!(ks), keys(t.tags)))
-        vs = t.tags[k]
-        isempty(vs) && continue
-        push!(words, length(vals), intern!(pool, k))
-        for v in vs
-            push!(vals, intern!(pool, v))
-        end
+    sorted_indices!(perm, tags)
+    nv = 0
+    for i in perm
+        n = length(tags.vals[i])
+        iszero(n) && continue
+        push!(words, nv, intern!(pool, tags.keys[i]))
+        nv += n
+    end
+    for i in perm, v in tags.vals[i]
+        push!(vals, intern!(pool, v))
     end
     pk = (length(words) - 3) ÷ 2
     push!(words, length(vals))
     append!(words, vals)
     sec = length(words) - 3
-    for k in sort!(append!(empty!(ks), keys(t.info)))
-        push!(words, intern!(pool, k), intern!(pool, t.info[k]))
+    for i in sorted_indices!(perm, info)
+        push!(words, intern!(pool, info.keys[i]), intern!(pool, info.vals[i]))
     end
-    words[1], words[2], words[3] = pk, length(t.info), sec
+    words[1], words[2], words[3] = pk, length(info), sec
 
     # Pack the fixed header into one word buffer: writing scalars to an IO one by one
     # boxes each of them.
     head[1] = WRITE_FLAGS
-    head[2] = intern!(pool, t.uri)
+    head[2] = uri
     head[3] = t.subsong
     head[4], head[5] = split64(t.filesize)
     head[6], head[7] = split64(t.timestamp)

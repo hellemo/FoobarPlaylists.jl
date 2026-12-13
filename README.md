@@ -73,7 +73,8 @@ write_fpl("/mnt/c/Users/me/Desktop/album.fpl", entries)
 
 ## API Reference
 
-* `FPLTrack(; uri, path, ...)`: One playlist entry. Tag keys are normalised to upper case and info keys to lower case; unset ReplayGain values are `-1000` (gain) / `-1` (peak).
+* `FPLTrack(; uri, path, ...)`: One playlist entry. `tags` and `info` are `FieldDict`s; unset ReplayGain values are `-1000` (gain) / `-1` (peak).
+* `FieldDict{V}`: An `AbstractDict{String,V}` whose keys keep their original case (as stored by foobar2000) but are looked up case-insensitively, so `t.tags["TITLE"]` finds a field stored as `title`.
 * `FPLPlaylist(tracks)`: An `AbstractVector{FPLTrack}`.
 * `read_fpl(path_or_io) -> FPLPlaylist`: Parse a foobar2000 binary `.fpl` file or `IO` stream (from its current position).
 * `write_fpl(path_or_io, playlist::FPLPlaylist)`: Serialize an `FPLPlaylist` into a foobar2000 `.fpl` file or `IO`. Writing to a path is atomic.
